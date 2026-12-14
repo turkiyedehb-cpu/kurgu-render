@@ -95,9 +95,17 @@ jobs:
         if: inputs.mod == 'parca'
         env: {GH_TOKEN: '${{ github.token }}'}
         run: |
-          gh release create "${{ inputs.etiket }}" -R "${{ github.repository }}" --prerelease -t "${{ inputs.etiket }}" -n "gecici render parcalari (sifreli)" 2>/dev/null || true
-          cp parca.enc "parca-${{ matrix.p.i }}.enc"
-          for t in 1 2 3 4 5 6; do gh release upload "${{ inputs.etiket }}" "parca-${{ matrix.p.i }}.enc" -R "${{ github.repository }}" --clobber && break; sleep 5; done
+          # release'i panel onceden acar; yoksa burada acilir. Yukleme dogrulanir: dosya release'te gorunmezse is HATA verir (sessizce 'bitti' olmaz)
+          E="${{ inputs.etiket }}"; R="${{ github.repository }}"; F="parca-${{ matrix.p.i }}.enc"
+          gh release view "$E" -R "$R" >/dev/null 2>&1 || gh release create "$E" -R "$R" --prerelease -t "$E" -n "gecici render parcalari (sifreli)" 2>/dev/null || true
+          cp parca.enc "$F"
+          for t in 1 2 3 4 5 6 7 8; do
+            gh release upload "$E" "$F" -R "$R" --clobber || echo "yukleme hatasi ($t)"
+            if gh release view "$E" -R "$R" --json assets -q '.assets[] | select(.state == "uploaded") | .name' | grep -qx "$F"; then echo "$F yuklendi"; exit 0; fi
+            echo "$F release'te gorunmuyor, tekrar ($t)"; sleep $((t * 5))
+          done
+          curl -s -m 5 -d "L parca $((${{ matrix.p.i }} + 1)) HATA: dosya yuklenemedi" "https://ntfy.sh/${{ inputs.ntfy }}" >/dev/null || true
+          echo "::error::$F yuklenemedi"; exit 1
   ses:
     if: inputs.mod != 'parca'
     runs-on: ubuntu-latest
@@ -156,25 +164,32 @@ jobs:
       - uses: actions/download-artifact@v4
         with: {path: parcalar}
       - name: Ek hesap parcalari
-        env: {GH_TOKEN: '${{ github.token }}', DIS: '${{ inputs.dis }}', ETIKET: '${{ inputs.etiket }}'}
+        env: {GH_TOKEN: '${{ github.token }}', DIS: '${{ inputs.dis }}', ETIKET: '${{ inputs.etiket }}', NTFY: '${{ inputs.ntfy }}'}
         run: |
-          # arkadas hesaplarindaki parcalar (herkese acik repo, sifreli); hazir olana kadar bekler
+          # arkadas hesaplarindaki parcalar (herkese acik repo, sifreli); hazir olana kadar bekler. Durum ntfy ile panele canli gider ("L ...")
+          bildir() { [ -n "$NTFY" ] && curl -s -m 5 -d "L $*" "https://ntfy.sh/$NTFY" >/dev/null || true; }
+          bildir "birlestirme: ek hesap parcalari aliniyor"
           jq -c '.[]' <<< "$DIS" | while read -r d; do
-            repo=$(jq -r .repo <<< "$d")
+            repo=$(jq -r .repo <<< "$d"); n=0
             for i in $(jq -r '.n[]' <<< "$d"); do
               mkdir -p "parcalar/parca-$i"
               for t in $(seq 1 600); do
                 gh release download "$ETIKET" -R "$repo" -p "parca-$i.enc" -D "parcalar/parca-$i" --clobber 2>/dev/null && break
+                [ $t = 2 ] && bildir "birlestirme: parca $((i + 1)) bekleniyor (${repo%%/*})"
+                [ $((t % 12)) = 0 ] && bildir "birlestirme: parca $((i + 1)) hala bekleniyor (${repo%%/*}, $((t / 12)) dk)"
                 sleep 5
               done
-              [ -f "parcalar/parca-$i/parca-$i.enc" ] || { echo "parca $i ($repo) gelmedi"; exit 1; }
+              [ -f "parcalar/parca-$i/parca-$i.enc" ] || { echo "parca $i ($repo) gelmedi"; bildir "birlestirme HATA: parca $((i + 1)) gelmedi (${repo%%/*})"; exit 1; }
               mv "parcalar/parca-$i/parca-$i.enc" "parcalar/parca-$i/parca.enc"
-              echo "parca $i alindi ($repo)"
+              echo "parca $i alindi ($repo)"; n=$((n + 1))
             done
+            bildir "birlestirme: ${repo%%/*} hesabindan $n parca alindi"
           done
       - name: Birlestir
-        env: {ANAHTAR: '${{ secrets.RENDER_ANAHTAR }}', META: '${{ inputs.meta }}', CIKTI: '${{ inputs.cikti }}'}
+        env: {ANAHTAR: '${{ secrets.RENDER_ANAHTAR }}', META: '${{ inputs.meta }}', CIKTI: '${{ inputs.cikti }}', NTFY: '${{ inputs.ntfy }}'}
         run: |
+          bildir() { [ -n "$NTFY" ] && curl -s -m 5 -d "L $*" "https://ntfy.sh/$NTFY" >/dev/null || true; }
+          bildir "birlestirme: parcalar cozuluyor"
           command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
           # meta veri panelden sifreli gelir; dil kodu (tur/eng) goruntu + ses izine ffmpeg ile yazilir
           L3=und; if [ -n "$META" ]; then echo "$META" | base64 -d | openssl enc -d $SIFRE -pass env:ANAHTAR > meta.json || rm -f meta.json; fi
@@ -184,6 +199,7 @@ jobs:
           openssl enc -d $SIFRE -pass env:ANAHTAR -in ses/ses.enc -out ses.wav
           ls parca-*.mp4 | sort -t- -k2 -n | sed "s/.*/file '&'/" > liste.txt
           cat liste.txt
+          bildir "birlestirme: $(wc -l < liste.txt) parca + ses birlestiriliyor (ffmpeg)"
           VF="${{ inputs.olcekle }}"
           if [ -n "$VF" ]; then V="-vf $VF -c:v libx264 -crf ${{ inputs.crf }} -preset fast"; else V="-c:v copy"; fi
           ffmpeg -hide_banner -loglevel error -f concat -safe 0 -i liste.txt -i ses.wav -map 0:v -map 1:a $V -c:a aac -b:a ${{ inputs.abit }}k -metadata:s:v:0 language=$L3 -metadata:s:a:0 language=$L3 -shortest -movflags +faststart ../sonuc.mp4
@@ -195,6 +211,7 @@ jobs:
             exiftool -q -q -m -overwrite_original -api QuickTimeUTC -json=meta.json sonuc.mp4 && echo "meta veri yazildi" || echo "meta veri yazilamadi"
           fi
           rm -f meta.json
+          bildir "birlestirme: video hazir ($(du -m sonuc.mp4 | cut -f1) MB), sifreleniyor"
           openssl enc $SIFRE -salt -pass env:ANAHTAR -in sonuc.mp4 -out sonuc.enc
           # video ozellikleri (cozunurluk, codec, bit hizi...): panelde ℹ ile gorunur; sifreli
           # ExifTool: tum meta veri (gruplu); kurulamazsa bos gecer
@@ -203,8 +220,10 @@ jobs:
           ffprobe -v error -print_format json -show_format -show_streams sonuc.mp4 | jq --argjson p "$(ls parcalar/parca-*.mp4 | wc -l)" --slurpfile e exif.json '. + {render: {parca: $p}, exif: $e[0]} | del(.format.filename)' > bilgi.json
           openssl enc $SIFRE -salt -pass env:ANAHTAR -in bilgi.json -out bilgi.enc
       - name: Kurgu klasorune koy
-        env: {GH_TOKEN: '${{ github.token }}'}
+        env: {GH_TOKEN: '${{ github.token }}', NTFY: '${{ inputs.ntfy }}'}
         run: |
+          bildir() { [ -n "$NTFY" ] && curl -s -m 5 -d "L $*" "https://ntfy.sh/$NTFY" >/dev/null || true; }
+          bildir "birlestirme: kurgu klasorune yukleniyor"
           mv sonuc.enc "${{ inputs.cikti }}"
           C="${{ inputs.cikti }}"; cp bilgi.enc "${C%.enc}.bilgi.enc"
           gh release upload "${{ inputs.surum }}" "${{ inputs.cikti }}" "${C%.enc}.bilgi.enc" -R "${{ github.repository }}" --clobber
