@@ -158,9 +158,9 @@ jobs:
             repo=$(jq -r .repo <<< "$d")
             for i in $(jq -r '.n[]' <<< "$d"); do
               mkdir -p "parcalar/parca-$i"
-              for t in $(seq 1 200); do
+              for t in $(seq 1 600); do
                 gh release download "$ETIKET" -R "$repo" -p "parca-$i.enc" -D "parcalar/parca-$i" --clobber 2>/dev/null && break
-                sleep 15
+                sleep 5
               done
               [ -f "parcalar/parca-$i/parca-$i.enc" ] || { echo "parca $i ($repo) gelmedi"; exit 1; }
               mv "parcalar/parca-$i/parca-$i.enc" "parcalar/parca-$i/parca.enc"
