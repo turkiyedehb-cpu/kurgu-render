@@ -34,21 +34,24 @@ jobs:
       fail-fast: true
       matrix:
         p: ${{ fromJSON(inputs.parcalar) }}
+    # makinelerden sadece onemli anlar panele canli gider (kullanici 14 Ara): tekrar denemeler, yavas kurulum, hata
+    env: {NTFY: '${{ inputs.ntfy }}', PI: '${{ matrix.p.i }}'}
     steps:
       - name: Paket
         env: {GH_TOKEN: '${{ github.token }}', ANAHTAR: '${{ secrets.RENDER_ANAHTAR }}'}
         run: |
           # kod paketi + bu kurgunun klasorundeki (release) klipler
+          L() { [ -n "$NTFY" ] && curl -s -m 5 -d "L parça $((PI + 1)) ($GITHUB_REPOSITORY_OWNER): $*" "https://ntfy.sh/$NTFY" >/dev/null || true; }
           R="${{ inputs.kaynak }}"; [ -n "$R" ] || R="${{ github.repository }}"
           # gecici ag hatalarinda 5 kereye kadar tekrar dener (41 makine ayni anda indirirken ara sira kopuyor)
-          for t in 1 2 3 4 5; do gh release download "${{ inputs.surum }}" -R "$R" -p "paket-${{ inputs.etiket }}.enc" --clobber && break; [ $t = 5 ] && exit 1; echo "paket indirilemedi, tekrar ($t)"; sleep $((t * 3)); done
+          for t in 1 2 3 4 5; do gh release download "${{ inputs.surum }}" -R "$R" -p "paket-${{ inputs.etiket }}.enc" --clobber && break; [ $t = 5 ] && { L "HATA: kod paketi 5 denemede indirilemedi"; exit 1; }; echo "paket indirilemedi, tekrar ($t)"; L "kod paketi indirilemedi, tekrar deneniyor ($t)"; sleep $((t * 3)); done
           mkdir remotion
           openssl enc -d $SIFRE -pass env:ANAHTAR -in "paket-${{ inputs.etiket }}.enc" | tar -x -C remotion
           rm -f paket-*.enc
           jq -r '.dosyalar[]' remotion/gh_varlik.json | sort -u | sed 's/.*/&.enc/' > gerekli.txt
           echo "$(wc -l < gerekli.txt) klip indiriliyor"
           mkdir v
-          for t in 1 2 3 4 5; do xargs -a gerekli.txt printf -- '-p\n%s\n' | xargs -d '\n' gh release download "${{ inputs.surum }}" -R "$R" -D v --clobber && break; [ $t = 5 ] && exit 1; echo "klipler indirilemedi, tekrar ($t)"; sleep $((t * 3)); done
+          for t in 1 2 3 4 5; do xargs -a gerekli.txt printf -- '-p\n%s\n' | xargs -d '\n' gh release download "${{ inputs.surum }}" -R "$R" -D v --clobber && break; [ $t = 5 ] && { L "HATA: klipler 5 denemede indirilemedi"; exit 1; }; echo "klipler indirilemedi, tekrar ($t)"; L "klipler indirilemedi, tekrar deneniyor ($t)"; sleep $((t * 3)); done
           jq -r '.dosyalar | to_entries[] | "\(.value)\t\(.key)"' remotion/gh_varlik.json | while IFS=$'\t' read -r h f; do
             mkdir -p "remotion/public/$(dirname "$f")"
             openssl enc -d $SIFRE -pass env:ANAHTAR -in "v/$h.enc" -out "remotion/public/$f"
@@ -69,8 +72,11 @@ jobs:
       - name: Kurulum
         working-directory: remotion
         run: |
-          if [ "${{ steps.nm.outputs.cache-hit }}" != "true" ]; then npm ci --no-audit --no-fund --loglevel=error; else echo "paketler onbellekten geldi"; fi
+          L() { [ -n "$NTFY" ] && curl -s -m 5 -d "L parça $((PI + 1)) ($GITHUB_REPOSITORY_OWNER): $*" "https://ntfy.sh/$NTFY" >/dev/null || true; }
+          t0=$(date +%s)
+          if [ "${{ steps.nm.outputs.cache-hit }}" != "true" ]; then L "önbellek yok, paketler kuruluyor (npm ci)"; npm ci --no-audit --no-fund --loglevel=error; else echo "paketler onbellekten geldi"; fi
           npx remotion browser ensure
+          d=$(( $(date +%s) - t0 )); [ $d -ge 90 ] && L "kurulum uzun sürdü: $d sn" || true
       - name: Render
         working-directory: remotion
         env: {NTFY: '${{ inputs.ntfy }}', SIRA: '${{ matrix.p.i }}'}
@@ -102,10 +108,14 @@ jobs:
           for t in 1 2 3 4 5 6 7 8; do
             gh release upload "$E" "$F" -R "$R" --clobber || echo "yukleme hatasi ($t)"
             if gh release view "$E" -R "$R" --json assets -q '.assets[] | select(.state == "uploaded") | .name' | grep -qx "$F"; then echo "$F yuklendi"; exit 0; fi
-            echo "$F release'te gorunmuyor, tekrar ($t)"; sleep $((t * 5))
+            echo "$F release'te gorunmuyor, tekrar ($t)"; curl -s -m 5 -d "L parça $((PI + 1)) ($GITHUB_REPOSITORY_OWNER): dosya yüklenemedi, tekrar deneniyor ($t)" "https://ntfy.sh/$NTFY" >/dev/null || true; sleep $((t * 5))
           done
           curl -s -m 5 -d "L parca $((${{ matrix.p.i }} + 1)) HATA: dosya yuklenemedi" "https://ntfy.sh/${{ inputs.ntfy }}" >/dev/null || true
           echo "::error::$F yuklenemedi"; exit 1
+      - name: Hata bildir
+        if: failure()
+        run: |
+          curl -s -m 5 -d "L parça $((PI + 1)) ($GITHUB_REPOSITORY_OWNER) HATA: iş başarısız oldu (ayrıntı iş bitince logda)" "https://ntfy.sh/$NTFY" >/dev/null || true
   ses:
     if: inputs.mod != 'parca'
     runs-on: ubuntu-latest
@@ -188,24 +198,45 @@ jobs:
       - name: Birlestir
         env: {ANAHTAR: '${{ secrets.RENDER_ANAHTAR }}', META: '${{ inputs.meta }}', CIKTI: '${{ inputs.cikti }}', NTFY: '${{ inputs.ntfy }}'}
         run: |
-          bildir() { [ -n "$NTFY" ] && curl -s -m 5 -d "L $*" "https://ntfy.sh/$NTFY" >/dev/null || true; }
+          bildir() { echo "[$(date -u +%H:%M:%S)] $*"; [ -n "$NTFY" ] && curl -s -m 5 -d "L $*" "https://ntfy.sh/$NTFY" >/dev/null || true; }
+          T0=$SECONDS; sure() { SN="$((SECONDS - T0)) sn"; T0=$SECONDS; }
+          mmss() { printf '%d:%02d' $(($1 / 60)) $(($1 % 60)); }
           bildir "birlestirme: parcalar cozuluyor"
           command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
           # meta veri panelden sifreli gelir; dil kodu (tur/eng) goruntu + ses izine ffmpeg ile yazilir
           L3=und; if [ -n "$META" ]; then echo "$META" | base64 -d | openssl enc -d $SIFRE -pass env:ANAHTAR > meta.json || rm -f meta.json; fi
           if [ -f meta.json ]; then L3=$(jq -r '.[0]["XMP-dc:Language"] // ""' meta.json | sed 's/^tr$/tur/;s/^en$/eng/'); [ -n "$L3" ] || L3=und; fi
           cd parcalar
-          for d in parca-*; do openssl enc -d $SIFRE -pass env:ANAHTAR -in "$d/parca.enc" -out "$d.mp4"; done
+          N=$(ls -d parca-*/ | wc -l); k=0
+          for d in $(ls -d parca-*/ | tr -d / | sort -t- -k2 -n); do
+            openssl enc -d $SIFRE -pass env:ANAHTAR -in "$d/parca.enc" -out "$d.mp4"; k=$((k + 1))
+            echo "  $d cozuldu ($k/$N, $(du -m "$d.mp4" | cut -f1) MB)"
+            { [ $((k % 5)) = 0 ] || [ $k = $N ]; } && bildir "birlestirme: parca cozuluyor $k/$N"
+          done
           openssl enc -d $SIFRE -pass env:ANAHTAR -in ses/ses.enc -out ses.wav
+          sure; bildir "birlestirme: $N parca cozuldu ($(du -cm parca-*.mp4 | tail -1 | cut -f1) MB, $SN)"
           ls parca-*.mp4 | sort -t- -k2 -n | sed "s/.*/file '&'/" > liste.txt
-          cat liste.txt
-          bildir "birlestirme: $(wc -l < liste.txt) parca + ses birlestiriliyor (ffmpeg)"
+          TOP=$(ffprobe -v error -show_entries format=duration -of csv=p=0 ses.wav | cut -d. -f1); [ -n "$TOP" ] && [ "$TOP" -gt 0 ] || TOP=1
+          bildir "birlestirme: $(wc -l < liste.txt) parca + ses birlestiriliyor (ffmpeg, $(mmss $TOP))"
           VF="${{ inputs.olcekle }}"
           if [ -n "$VF" ]; then V="-vf $VF -c:v libx264 -crf ${{ inputs.crf }} -preset fast"; else V="-c:v copy"; fi
-          ffmpeg -hide_banner -loglevel error -f concat -safe 0 -i liste.txt -i ses.wav -map 0:v -map 1:a $V -c:a aac -b:a ${{ inputs.abit }}k -metadata:s:v:0 language=$L3 -metadata:s:a:0 language=$L3 -shortest -movflags +faststart ../sonuc.mp4
+          rm -f ilerleme.txt
+          ffmpeg -hide_banner -loglevel warning -nostats -progress ilerleme.txt -stats_period 5 -f concat -safe 0 -i liste.txt -i ses.wav -map 0:v -map 1:a $V -c:a aac -b:a ${{ inputs.abit }}k -metadata:s:v:0 language=$L3 -metadata:s:a:0 language=$L3 -shortest -movflags +faststart ../sonuc.mp4 &
+          FP=$!; SON=""
+          while kill -0 $FP 2>/dev/null; do
+            sleep 10
+            US=$(grep -a '^out_time_us=' ilerleme.txt 2>/dev/null | tail -1 | cut -d= -f2 | tr -dc 0-9); [ -n "$US" ] || continue
+            S=$((US / 1000000)); P=$((S * 100 / TOP)); [ $P -gt 100 ] && P=100
+            HIZ=$(grep -a '^speed=' ilerleme.txt | tail -1 | cut -d= -f2 | tr -d ' ')
+            if [ $P -ge 100 ]; then M="birlestirme: son duzenleme (faststart, dosya basina bilgi yaziliyor)"; else M="birlestirme %$P · $(mmss $S) / $(mmss $TOP) · hiz $HIZ"; fi
+            [ "$M" != "$SON" ] && bildir "$M"; SON="$M"
+          done
+          wait $FP
+          sure; bildir "birlestirme: ffmpeg bitti ($SN)"
           cd ..
           # ExifTool (meta yazma + okuma); kurulamazsa bos gecer
           (command -v exiftool >/dev/null || (sudo apt-get install -y -qq libimage-exiftool-perl >/dev/null 2>&1 || (sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq libimage-exiftool-perl >/dev/null 2>&1))) || true
+          sure; echo "exiftool kurulumu: $SN"
           # meta veri: baslik, aciklama, etiketler, kanal, telif, tarih (panelden sifreli gelir)
           if [ -f meta.json ] && command -v exiftool >/dev/null; then
             exiftool -q -q -m -overwrite_original -api QuickTimeUTC -json=meta.json sonuc.mp4 && echo "meta veri yazildi" || echo "meta veri yazilamadi"
@@ -213,6 +244,7 @@ jobs:
           rm -f meta.json
           bildir "birlestirme: video hazir ($(du -m sonuc.mp4 | cut -f1) MB), sifreleniyor"
           openssl enc $SIFRE -salt -pass env:ANAHTAR -in sonuc.mp4 -out sonuc.enc
+          sure; bildir "birlestirme: sifrelendi ($SN)"
           # video ozellikleri (cozunurluk, codec, bit hizi...): panelde ℹ ile gorunur; sifreli
           # ExifTool: tum meta veri (gruplu); kurulamazsa bos gecer
           AD="${CIKTI%.enc}.mp4"; ln -f sonuc.mp4 "$AD"
@@ -222,8 +254,14 @@ jobs:
       - name: Kurgu klasorune koy
         env: {GH_TOKEN: '${{ github.token }}', NTFY: '${{ inputs.ntfy }}'}
         run: |
-          bildir() { [ -n "$NTFY" ] && curl -s -m 5 -d "L $*" "https://ntfy.sh/$NTFY" >/dev/null || true; }
-          bildir "birlestirme: kurgu klasorune yukleniyor"
+          bildir() { echo "[$(date -u +%H:%M:%S)] $*"; [ -n "$NTFY" ] && curl -s -m 5 -d "L $*" "https://ntfy.sh/$NTFY" >/dev/null || true; }
           mv sonuc.enc "${{ inputs.cikti }}"
           C="${{ inputs.cikti }}"; cp bilgi.enc "${C%.enc}.bilgi.enc"
+          bildir "birlestirme: kurgu klasorune yukleniyor ($(du -m "$C" | cut -f1) MB)"
           gh release upload "${{ inputs.surum }}" "${{ inputs.cikti }}" "${C%.enc}.bilgi.enc" -R "${{ github.repository }}" --clobber
+          bildir "birlestirme: yuklendi ($SECONDS sn)"
+      - name: Hata bildir
+        if: failure()
+        env: {NTFY: '${{ inputs.ntfy }}'}
+        run: |
+          curl -s -m 5 -d "L birlestirme HATA: iş başarısız oldu (ayrıntı iş bitince logda)" "https://ntfy.sh/$NTFY" >/dev/null || true
