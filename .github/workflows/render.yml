@@ -17,6 +17,9 @@ on:
       mod: {description: 'tam = parcalar + ses + birlestir; parca = sadece parcalar (ek hesap)', required: false, type: string, default: 'tam'}
       kaynak: {description: 'paket + kliplerin oldugu repo (bos = bu repo)', required: false, type: string, default: ''}
       dis: {description: 'ek hesaplarin parcalari JSON [{repo, n:[sira]}]', required: false, type: string, default: '[]'}
+      crf: {description: 'h264 CRF (18 yuksek, 21 YouTube, 24 kucuk)', required: false, type: string, default: '21'}
+      abit: {description: 'ses bit hizi kb/sn', required: false, type: string, default: '320'}
+      meta: {description: 'sifreli ExifTool JSON (baslik, aciklama, etiket, tarih...)', required: false, type: string, default: ''}
 permissions:
   contents: write
 env:
@@ -37,14 +40,15 @@ jobs:
         run: |
           # kod paketi + bu kurgunun klasorundeki (release) klipler
           R="${{ inputs.kaynak }}"; [ -n "$R" ] || R="${{ github.repository }}"
-          gh release download "${{ inputs.surum }}" -R "$R" -p "paket-${{ inputs.etiket }}.enc"
+          # gecici ag hatalarinda 5 kereye kadar tekrar dener (41 makine ayni anda indirirken ara sira kopuyor)
+          for t in 1 2 3 4 5; do gh release download "${{ inputs.surum }}" -R "$R" -p "paket-${{ inputs.etiket }}.enc" --clobber && break; [ $t = 5 ] && exit 1; echo "paket indirilemedi, tekrar ($t)"; sleep $((t * 3)); done
           mkdir remotion
           openssl enc -d $SIFRE -pass env:ANAHTAR -in "paket-${{ inputs.etiket }}.enc" | tar -x -C remotion
           rm -f paket-*.enc
           jq -r '.dosyalar[]' remotion/gh_varlik.json | sort -u | sed 's/.*/&.enc/' > gerekli.txt
           echo "$(wc -l < gerekli.txt) klip indiriliyor"
           mkdir v
-          xargs -a gerekli.txt printf -- '-p\n%s\n' | xargs -d '\n' gh release download "${{ inputs.surum }}" -R "$R" -D v
+          for t in 1 2 3 4 5; do xargs -a gerekli.txt printf -- '-p\n%s\n' | xargs -d '\n' gh release download "${{ inputs.surum }}" -R "$R" -D v --clobber && break; [ $t = 5 ] && exit 1; echo "klipler indirilemedi, tekrar ($t)"; sleep $((t * 3)); done
           jq -r '.dosyalar | to_entries[] | "\(.value)\t\(.key)"' remotion/gh_varlik.json | while IFS=$'\t' read -r h f; do
             mkdir -p "remotion/public/$(dirname "$f")"
             openssl enc -d $SIFRE -pass env:ANAHTAR -in "v/$h.enc" -out "remotion/public/$f"
@@ -73,7 +77,7 @@ jobs:
         run: |
           set -o pipefail
           son=0
-          npx remotion render src/index.ts "${{ inputs.komp }}" parca.mp4 --frames=${{ matrix.p.a }} --codec=h264 --crf=18 --muted --scale=${{ inputs.olcek }} --concurrency=4 2>&1 | stdbuf -oL tr '\r' '\n' | while IFS= read -r l; do
+          npx remotion render src/index.ts "${{ inputs.komp }}" parca.mp4 --frames=${{ matrix.p.a }} --codec=h264 --crf=${{ inputs.crf }} --muted --scale=${{ inputs.olcek }} --concurrency=4 2>&1 | stdbuf -oL tr '\r' '\n' | while IFS= read -r l; do
             if [[ "$l" =~ Rendered\ ([0-9]+)/([0-9]+) ]]; then
               simdi=$(date +%s)
               if [ -n "$NTFY" ] && [ $((simdi - son)) -ge 10 ]; then son=$simdi; curl -s -m 5 -d "P $SIRA ${BASH_REMATCH[1]} ${BASH_REMATCH[2]}" "https://ntfy.sh/$NTFY" >/dev/null || true; echo "$l"; fi
@@ -104,14 +108,15 @@ jobs:
         run: |
           # kod paketi + bu kurgunun klasorundeki (release) klipler
           R="${{ inputs.kaynak }}"; [ -n "$R" ] || R="${{ github.repository }}"
-          gh release download "${{ inputs.surum }}" -R "$R" -p "paket-${{ inputs.etiket }}.enc"
+          # gecici ag hatalarinda 5 kereye kadar tekrar dener (41 makine ayni anda indirirken ara sira kopuyor)
+          for t in 1 2 3 4 5; do gh release download "${{ inputs.surum }}" -R "$R" -p "paket-${{ inputs.etiket }}.enc" --clobber && break; [ $t = 5 ] && exit 1; echo "paket indirilemedi, tekrar ($t)"; sleep $((t * 3)); done
           mkdir remotion
           openssl enc -d $SIFRE -pass env:ANAHTAR -in "paket-${{ inputs.etiket }}.enc" | tar -x -C remotion
           rm -f paket-*.enc
           jq -r '.dosyalar[]' remotion/gh_varlik.json | sort -u | sed 's/.*/&.enc/' > gerekli.txt
           echo "$(wc -l < gerekli.txt) klip indiriliyor"
           mkdir v
-          xargs -a gerekli.txt printf -- '-p\n%s\n' | xargs -d '\n' gh release download "${{ inputs.surum }}" -R "$R" -D v
+          for t in 1 2 3 4 5; do xargs -a gerekli.txt printf -- '-p\n%s\n' | xargs -d '\n' gh release download "${{ inputs.surum }}" -R "$R" -D v --clobber && break; [ $t = 5 ] && exit 1; echo "klipler indirilemedi, tekrar ($t)"; sleep $((t * 3)); done
           jq -r '.dosyalar | to_entries[] | "\(.value)\t\(.key)"' remotion/gh_varlik.json | while IFS=$'\t' read -r h f; do
             mkdir -p "remotion/public/$(dirname "$f")"
             openssl enc -d $SIFRE -pass env:ANAHTAR -in "v/$h.enc" -out "remotion/public/$f"
@@ -168,7 +173,7 @@ jobs:
             done
           done
       - name: Birlestir
-        env: {ANAHTAR: '${{ secrets.RENDER_ANAHTAR }}'}
+        env: {ANAHTAR: '${{ secrets.RENDER_ANAHTAR }}', META: '${{ inputs.meta }}', CIKTI: '${{ inputs.cikti }}'}
         run: |
           command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
           cd parcalar
@@ -177,21 +182,26 @@ jobs:
           ls parca-*.mp4 | sort -t- -k2 -n | sed "s/.*/file '&'/" > liste.txt
           cat liste.txt
           VF="${{ inputs.olcekle }}"
-          if [ -n "$VF" ]; then V="-vf $VF -c:v libx264 -crf 20 -preset fast"; else V="-c:v copy"; fi
-          ffmpeg -hide_banner -loglevel error -f concat -safe 0 -i liste.txt -i ses.wav -map 0:v -map 1:a $V -c:a aac -b:a 320k -shortest -movflags +faststart ../sonuc.mp4
+          if [ -n "$VF" ]; then V="-vf $VF -c:v libx264 -crf ${{ inputs.crf }} -preset fast"; else V="-c:v copy"; fi
+          ffmpeg -hide_banner -loglevel error -f concat -safe 0 -i liste.txt -i ses.wav -map 0:v -map 1:a $V -c:a aac -b:a ${{ inputs.abit }}k -shortest -movflags +faststart ../sonuc.mp4
           cd ..
+          # ExifTool (meta yazma + okuma); kurulamazsa bos gecer
+          (command -v exiftool >/dev/null || (sudo apt-get install -y -qq libimage-exiftool-perl >/dev/null 2>&1 || (sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq libimage-exiftool-perl >/dev/null 2>&1))) || true
+          # meta veri: baslik, aciklama, etiketler, kanal, telif, tarih (panelden sifreli gelir)
+          if [ -n "$META" ] && command -v exiftool >/dev/null; then
+            echo "$META" | base64 -d | openssl enc -d $SIFRE -pass env:ANAHTAR > meta.json && exiftool -q -q -m -overwrite_original -api QuickTimeUTC -json=meta.json sonuc.mp4 && echo "meta veri yazildi" || echo "meta veri yazilamadi"
+            rm -f meta.json
+          fi
           openssl enc $SIFRE -salt -pass env:ANAHTAR -in sonuc.mp4 -out sonuc.enc
           # video ozellikleri (cozunurluk, codec, bit hizi...): panelde ℹ ile gorunur; sifreli
           # ExifTool: tum meta veri (gruplu); kurulamazsa bos gecer
-          (command -v exiftool >/dev/null || (sudo apt-get install -y -qq libimage-exiftool-perl >/dev/null 2>&1 || (sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq libimage-exiftool-perl >/dev/null 2>&1))) || true
-          (exiftool -json -G -a sonuc.mp4 2>/dev/null || echo '[{}]') | jq '.[0] | del(.SourceFile, ."File:Directory", ."File:FilePermissions", ."File:FileAccessDate", ."File:FileInodeChangeDate", ."File:FileModifyDate")' > exif.json || echo '{}' > exif.json
+          AD="${CIKTI%.enc}.mp4"; ln -f sonuc.mp4 "$AD"
+          (exiftool -json -G -a "$AD" 2>/dev/null || echo '[{}]') | jq '.[0] | del(.SourceFile, ."File:Directory", ."File:FilePermissions", ."File:FileAccessDate", ."File:FileInodeChangeDate", ."File:FileModifyDate")' > exif.json || echo '{}' > exif.json
           ffprobe -v error -print_format json -show_format -show_streams sonuc.mp4 | jq --argjson p "$(ls parcalar/parca-*.mp4 | wc -l)" --slurpfile e exif.json '. + {render: {parca: $p}, exif: $e[0]} | del(.format.filename)' > bilgi.json
           openssl enc $SIFRE -salt -pass env:ANAHTAR -in bilgi.json -out bilgi.enc
       - name: Kurgu klasorune koy
         env: {GH_TOKEN: '${{ github.token }}'}
         run: |
-          cp sonuc.enc "${{ inputs.cikti }}"
+          mv sonuc.enc "${{ inputs.cikti }}"
           C="${{ inputs.cikti }}"; cp bilgi.enc "${C%.enc}.bilgi.enc"
           gh release upload "${{ inputs.surum }}" "${{ inputs.cikti }}" "${C%.enc}.bilgi.enc" -R "${{ github.repository }}" --clobber
-      - uses: actions/upload-artifact@v4
-        with: {name: sonuc, path: sonuc.enc, retention-days: 1, compression-level: 0}
