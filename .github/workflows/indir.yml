@@ -1,0 +1,94 @@
+# Kurgu Atolyesi: bilgisayardan inmeyen videolari GitHub sunucusunda yt-dlp ile indirir (panel bu dosyayi repoya kendisi koyar; elle degistirme)
+# veri = RENDER_ANAHTAR ile sifreli {url, args (yt-dlp format ayarlari), cerez (Netscape metni)}; adres loglarda gizlenir.
+# Cikti: release i-<etiket> icine sifreli parcalar (dosya basina 1900 MB) + sifreli bilgi.json; panel indirip cozer, sonra release'i siler.
+name: indir
+run-name: indir ${{ inputs.etiket }}
+on:
+  workflow_dispatch:
+    inputs:
+      etiket: {description: 'is etiketi', required: true, type: string}
+      veri: {description: 'sifreli JSON (base64)', required: true, type: string}
+      ntfy: {description: 'ilerleme kanali (ntfy.sh)', required: false, type: string, default: ''}
+permissions:
+  contents: write
+env:
+  SIFRE: -aes-256-cbc -pbkdf2 -iter 100000 -md sha256
+jobs:
+  indir:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Indir
+        env: {GH_TOKEN: '${{ github.token }}', ANAHTAR: '${{ secrets.RENDER_ANAHTAR }}', VERI: '${{ inputs.veri }}', KANAL: '${{ inputs.ntfy }}', ETIKET: '${{ inputs.etiket }}'}
+        run: |
+          set -uo pipefail
+          bildir() { if [ -n "$KANAL" ]; then curl -s -m 10 -d "$1" "https://ntfy.sh/$KANAL" >/dev/null || true; fi; }
+          dur() { echo "HATA: $1"; bildir "I hata $1"; exit 1; }
+          echo "$VERI" | base64 -d | openssl enc -d $SIFRE -pass env:ANAHTAR > v.json || dur "veri cozulemedi (anahtar?)"
+          URL=$(jq -r .url v.json); echo "::add-mask::$URL"
+          bildir "I kurulum"
+          python3 -m pip install -q -U --break-system-packages "yt-dlp[default]" >/dev/null 2>&1 || python3 -m pip install -q -U "yt-dlp[default]" >/dev/null 2>&1 || dur "yt-dlp kurulamadi"
+          jq -r '.args[]' v.json > args.txt
+          CZ=(); if [ "$(jq -r '.cerez // ""' v.json)" != "" ]; then jq -r .cerez v.json > cerez.txt; CZ=(--cookies cerez.txt); fi
+          mapfile -t ARGS < args.txt
+          mkdir -p out
+          # kucuk: kucuk kopya isteniyorsa kisa kenar (px). O surum yoksa en kucuk surum iner ve burada kisa kenar bu olacak sekilde kucultulur (kullanici 15 Ara)
+          KUCUK=$(jq -r '.kucuk // 0' v.json); OLCEK=0
+          indir() {
+            SON=-1
+            python3 -m yt_dlp --newline --no-playlist --no-warnings --retries 10 --extractor-retries 5 --concurrent-fragments 8 --js-runtimes node \
+              --merge-output-format mp4 --remux-video mp4 --write-info-json -o "out/video.%(ext)s" "${CZ[@]}" "$@" "$URL" 2> hata.txt | while IFS= read -r s; do
+                P=$(echo "$s" | sed -nE 's/^\[download\] +([0-9]+)\.[0-9]+% of ~? *([0-9.]+[KMG]iB).*/\1 \2/p')
+                if [ -n "$P" ]; then Y=${P%% *}; Y10=$((Y / 10 * 10)); if [ "$Y10" != "$SON" ]; then SON=$Y10; bildir "I yuzde $P"; fi; fi
+              done
+          }
+          bul() { ls out/video.* 2>/dev/null | grep -v '\.info\.json$' | grep -vE '\.f[0-9]+\.|\.part$|\.ytdl$' | head -1; }
+          bildir "I indiriliyor"
+          indir "${ARGS[@]}"
+          V=$(bul)
+          if [ -z "$V" ] && [ "$KUCUK" -gt 0 ] && grep -qi 'requested format is not available' hata.txt; then
+            echo "istenen kucuk surum yok: en kucuk surum indirilip kisa kenar ${KUCUK} px yapilacak"
+            rm -rf out; mkdir -p out; bildir "I indiriliyor"
+            indir -f 'bv*+ba/b' -S '+res,vcodec:h264,acodec:aac'
+            V=$(bul); OLCEK=1
+          fi
+          rm -f cerez.txt
+          [ -n "$V" ] || dur "indirilemedi: $(tail -c 400 hata.txt | URL="$URL" python3 -c 'import os,sys; print(sys.stdin.read().replace(os.environ["URL"], "<adres>").replace("\n", " "))')"
+          if [ $OLCEK = 1 ]; then
+            WH=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$V" 2>/dev/null | head -1); W=${WH%x*}; H=${WH#*x}
+            if [ -n "$W" ] && [ -n "$H" ]; then
+              K=$(( W < H ? W : H ))
+              if [ "$K" -gt $((KUCUK + 8)) ]; then
+                if [ "$W" -lt "$H" ]; then SC="scale=${KUCUK}:-2"; else SC="scale=-2:${KUCUK}"; fi
+                echo "kucuk kopya: ${W}x${H} -> kisa kenar ${KUCUK}"; bildir "I kucultuluyor ${KUCUK}"
+                if ffmpeg -y -hide_banner -v error -i "$V" -map '0:v:0?' -map '0:a?' -vf "$SC" -c:v libx264 -preset veryfast -crf 26 -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart out/kucuk.mp4; then rm -f "$V"; mv out/kucuk.mp4 out/video.mp4; V=out/video.mp4
+                else rm -f out/kucuk.mp4; echo "kucultulemedi, indirilen gonderiliyor"; fi
+              fi
+            fi
+          fi
+          # Premiere uyumu (kullanici 15 Ara): H.264 + AAC yoksa burada donusturulur (ses AAC; VP8/VP9/AV1 goruntu H.264; mp4 disi -> mp4)
+          VC=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$V" 2>/dev/null | head -1)
+          AC=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$V" 2>/dev/null | head -1)
+          VA=(-c:v copy); AA=(-c:a copy); D=0
+          case "$VC" in vp8|vp9|av1) VA=(-c:v libx264 -preset veryfast -crf 18 -pix_fmt yuv420p); D=1;; esac
+          case "$AC" in opus|vorbis) AA=(-c:a aac -b:a 192k); D=1;; esac
+          [ "${V##*.}" != mp4 ] && D=1
+          if [ $D = 1 ]; then
+            echo "Premiere uyumu: goruntu ${VC:--} ses ${AC:--} donusturuluyor"; bildir "I donusturuluyor ${VC:--} ${AC:--}"
+            if ffmpeg -y -hide_banner -v error -i "$V" -map '0:v:0?' -map '0:a?' "${VA[@]}" "${AA[@]}" -movflags +faststart out/uyum.mp4; then rm -f "$V"; mv out/uyum.mp4 out/video.mp4; V=out/video.mp4
+            else rm -f out/uyum.mp4; echo "donusturulemedi, orijinal gonderiliyor"; fi
+          fi
+          EXT=${V##*.}; BOYUT=$(stat -c %s "$V")
+          jq -c --arg ext "$EXT" --argjson boyut "$BOYUT" '{baslik: .title, id: .id, sure: .duration, yukseklik: .height, genislik: .width, ext: $ext, boyut: $boyut}' out/video.info.json > bilgi.json 2>/dev/null || echo "{\"ext\":\"$EXT\",\"boyut\":$BOYUT}" > bilgi.json
+          echo "indi: $((BOYUT / 1048576)) MB ($EXT)"
+          bildir "I sifreleniyor $BOYUT"
+          mkdir -p enc
+          openssl enc -e $SIFRE -pass env:ANAHTAR -in "$V" | split -b 1900m -d -a 3 - enc/video.enc. || dur "sifrelenemedi"
+          openssl enc -e $SIFRE -pass env:ANAHTAR -in bilgi.json -out enc/bilgi.enc || dur "sifrelenemedi"
+          rm -rf out
+          for t in 1 2 3; do gh release create "i-$ETIKET" -R "${{ github.repository }}" --prerelease --title "i-$ETIKET" --notes "gecici indirme (sifreli)" && break; [ $t = 3 ] && dur "release acilamadi"; sleep 5; done
+          bildir "I yukleniyor $BOYUT"
+          for f in enc/*; do
+            for t in 1 2 3 4 5; do gh release upload "i-$ETIKET" "$f" -R "${{ github.repository }}" --clobber && break; [ $t = 5 ] && dur "yuklenemedi: $(basename $f)"; sleep $((t * 5)); done
+          done
+          bildir "I tamam $(ls enc | grep -c '^video\.enc\.') $BOYUT"
