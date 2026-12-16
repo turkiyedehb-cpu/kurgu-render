@@ -90,8 +90,8 @@ jobs:
             ffmpeg -y -hide_banner -v error -nostats -progress ilerleme.txt -user_agent 'Mozilla/5.0' -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "${ARGS[@]}" -movflags +faststart "$CIK" & FP=$!
             while kill -0 $FP 2>/dev/null; do
               sleep 5; [ -f ilerleme.txt ] || continue
-              OT=$(grep -oE '^out_time_us=[0-9]+' ilerleme.txt | tail -1 | cut -d= -f2); OT=$(( ${OT:-0} / 1000000 ))
-              HZ=$(grep -oE '^speed=.*' ilerleme.txt | tail -1 | cut -d= -f2 | tr -d ' '); FPS=$(grep -oE '^fps=.*' ilerleme.txt | tail -1 | cut -d= -f2)
+              OT=$(grep -oE '^out_time_us=[0-9]+' ilerleme.txt | tail -1 | cut -d= -f2 || true); OT=$(( ${OT:-0} / 1000000 ))
+              HZ=$(grep -oE '^speed=.*' ilerleme.txt | tail -1 | cut -d= -f2 | tr -d ' ' || true); FPS=$(grep -oE '^fps=.*' ilerleme.txt | tail -1 | cut -d= -f2 || true)
               BY=$(stat -c %s "$CIK" 2>/dev/null || echo 0); DT=$(( $(date +%s) - T0 )); Y=$(( OT * 100 / (PS > 0 ? PS : 1) ))
               echo "parca: %$Y · ${OT}/${PS} sn · ${FPS:-?} fps · hiz ${HZ:-?} · $((BY / 1048576)) MB · ${DT} sn"; bildir "I yuzde $Y $((BY / 1048576))MiB"
             done
@@ -210,8 +210,8 @@ jobs:
             rm -f ilerleme.txt; ffmpeg -y -hide_banner -v error -nostats -progress ilerleme.txt -i "$V" -map '0:v:0?' -map '0:a?' "${VA[@]}" "${AA[@]}" -movflags +faststart out/uyum.mp4 & FP=$!
             while kill -0 $FP 2>/dev/null; do
               sleep 5; [ -f ilerleme.txt ] || continue
-              OT=$(grep -oE '^out_time_us=[0-9]+' ilerleme.txt | tail -1 | cut -d= -f2); OT=$(( ${OT:-0} / 1000000 ))
-              HZ=$(grep -oE '^speed=.*' ilerleme.txt | tail -1 | cut -d= -f2 | tr -d ' '); FPS=$(grep -oE '^fps=.*' ilerleme.txt | tail -1 | cut -d= -f2)
+              OT=$(grep -oE '^out_time_us=[0-9]+' ilerleme.txt | tail -1 | cut -d= -f2 || true); OT=$(( ${OT:-0} / 1000000 ))
+              HZ=$(grep -oE '^speed=.*' ilerleme.txt | tail -1 | cut -d= -f2 | tr -d ' ' || true); FPS=$(grep -oE '^fps=.*' ilerleme.txt | tail -1 | cut -d= -f2 || true)
               BY=$(stat -c %s out/uyum.mp4 2>/dev/null || echo 0); DT=$(( $(date +%s) - T0 ))
               if [ "$SURE" -gt 0 ]; then Y=$(( OT * 100 / SURE )); KL=$( [ "$OT" -gt 0 ] && echo $(( DT * (SURE - OT) / OT )) || echo '?')
                 echo "donusturme: %$Y · ${OT}/${SURE} sn · ${FPS:-?} fps · hiz ${HZ:-?} · $((BY / 1048576)) MB · ${DT} sn gecti, ~${KL} sn kaldi"; bildir "I yuzde $Y $((BY / 1048576))MiB"
