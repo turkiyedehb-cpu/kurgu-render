@@ -28,7 +28,7 @@ env:
 jobs:
   parca:
     name: parca ${{ matrix.p.i }} ${{ matrix.p.a }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # ubuntu-latest artik 26.04: jq/ffmpeg eksik olabiliyor, isler sessizce dusuyordu (16 Ara)
     timeout-minutes: 45
     strategy:
       fail-fast: true
@@ -118,7 +118,7 @@ jobs:
           curl -s -m 5 -d "L parça $((PI + 1)) ($GITHUB_REPOSITORY_OWNER) HATA: iş başarısız oldu (ayrıntı iş bitince logda)" "https://ntfy.sh/$NTFY" >/dev/null || true
   ses:
     if: inputs.mod != 'parca'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # ubuntu-latest artik 26.04: jq/ffmpeg eksik olabiliyor, isler sessizce dusuyordu (16 Ara)
     timeout-minutes: 30
     steps:
       - name: Paket
@@ -168,7 +168,7 @@ jobs:
   birlestir:
     if: inputs.mod != 'parca'
     needs: [parca, ses]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # ubuntu-latest artik 26.04: jq/ffmpeg eksik olabiliyor, isler sessizce dusuyordu (16 Ara)
     timeout-minutes: 60
     steps:
       - uses: actions/download-artifact@v4
