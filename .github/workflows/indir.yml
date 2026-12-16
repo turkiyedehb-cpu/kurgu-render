@@ -82,8 +82,9 @@ jobs:
               echo "== Ses parcasi: tum ses AAC 192k (${PS} sn) =="; bildir "I parca ses"
               ARGS=(-i "$PU" -map 0:a:0 -vn -c:a aac -b:a 192k); CIK=out/video.m4a
             else
-              echo "== Goruntu parcasi ${PN}/${PK}: ${PB}. sn'den ${PS} sn, H.264 ultrafast crf 18 =="; bildir "I parca $PN"
-              ARGS=(-ss "$PB" -t "$PS" -i "$PU" -map 0:v:0 -an -c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p); CIK=out/video.mp4
+              # parcalar kisa oldugu icin veryfast crf 20 (ultrafast parca basina ~250 MB yapiyordu, toplam kaynaktan 5 kat buyuk)
+              echo "== Goruntu parcasi ${PN}/${PK}: ${PB}. sn'den ${PS} sn, H.264 veryfast crf 20 =="; bildir "I parca $PN"
+              ARGS=(-ss "$PB" -t "$PS" -i "$PU" -map 0:v:0 -an -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p); CIK=out/video.mp4
             fi
             T0=$(date +%s); rm -f ilerleme.txt
             ffmpeg -y -hide_banner -v error -nostats -progress ilerleme.txt -user_agent 'Mozilla/5.0' -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "${ARGS[@]}" -movflags +faststart "$CIK" & FP=$!
