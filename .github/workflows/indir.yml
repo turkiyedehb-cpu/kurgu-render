@@ -18,6 +18,11 @@ jobs:
     runs-on: ubuntu-24.04 # ubuntu-latest artik 26.04: jq/ffmpeg eksik olabiliyor, isler sessizce dusuyordu (16 Ara)
     timeout-minutes: 120
     steps:
+      # araclar (kullanici 16 Ara): yt-dlp + ffmpeg repo onbelleginde (~/araclar/bin). Yoksa is icinde bir kez indirilir,
+      # is basariyla bitince onbellege kaydedilir; panel Ayarlar > GitHub'dan onceden "Araclari kur" ile hazirlanabilir.
+      - name: Araclar (onbellek)
+        uses: actions/cache@v4
+        with: {path: ~/araclar, key: araclar-v1}
       - name: Indir
         env: {GH_TOKEN: '${{ github.token }}', ANAHTAR: '${{ secrets.RENDER_ANAHTAR }}', VERI: '${{ inputs.veri }}', KANAL: '${{ inputs.ntfy }}', ETIKET: '${{ inputs.etiket }}'}
         run: |
@@ -25,11 +30,16 @@ jobs:
           bildir() { if [ -n "$KANAL" ]; then curl -s -m 10 -d "$1" "https://ntfy.sh/$KANAL" >/dev/null || true; fi; }
           dur() { echo "HATA: $1"; bildir "I hata $1"; exit 1; }
           # gerekli araclar (yeni runner imajlarinda eksik olabiliyor: is mesajsiz dusuyordu)
-          for a in jq ffmpeg; do command -v $a >/dev/null || { echo "$a eksik, kuruluyor"; sudo apt-get update -qq >/dev/null 2>&1; sudo apt-get install -y -qq $a >/dev/null 2>&1 || dur "$a kurulamadi"; }; done
+          command -v jq >/dev/null || { echo "jq eksik, kuruluyor"; sudo apt-get update -qq >/dev/null 2>&1; sudo apt-get install -y -qq jq >/dev/null 2>&1 || dur "jq kurulamadi"; }
+          export PATH="$HOME/araclar/bin:$PATH"; mkdir -p ~/araclar/bin
+          if [ -x ~/araclar/bin/yt-dlp ]; then echo "yt-dlp onbellekten ($(yt-dlp --version))"; yt-dlp -U >/dev/null 2>&1 || true
+          else echo "yt-dlp onbellekte yok, indiriliyor"; curl -fsSL -o ~/araclar/bin/yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux && chmod +x ~/araclar/bin/yt-dlp || dur "yt-dlp indirilemedi"; fi
+          if [ -x ~/araclar/bin/ffmpeg ] && [ -x ~/araclar/bin/ffprobe ]; then echo "ffmpeg onbellekten"
+          else echo "ffmpeg onbellekte yok, indiriliyor"; curl -fsSL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz | tar -xJ -C /tmp && cp /tmp/ffmpeg-master-latest-linux64-gpl/bin/ffmpeg /tmp/ffmpeg-master-latest-linux64-gpl/bin/ffprobe ~/araclar/bin/ || dur "ffmpeg indirilemedi"; fi
           echo "$VERI" | base64 -d | openssl enc -d $SIFRE -pass env:ANAHTAR > v.json || dur "veri cozulemedi (anahtar?)"
+          # yalnizca araclari hazirla (panel "Araclari kur"): is basarili biter, onbellek kaydedilir
+          if [ "$(jq -r '.hazirla // false' v.json)" = true ]; then echo "araclar hazir: yt-dlp $(yt-dlp --version) · $(ffmpeg -version | head -1)"; bildir "I hazir"; exit 0; fi
           URL=$(jq -r .url v.json); echo "::add-mask::$URL"
-          bildir "I kurulum"
-          python3 -m pip install -q -U --break-system-packages "yt-dlp[default]" >/dev/null 2>&1 || python3 -m pip install -q -U "yt-dlp[default]" >/dev/null 2>&1 || dur "yt-dlp kurulamadi"
           jq -r '.args[]' v.json > args.txt
           CZ=(); if [ "$(jq -r '.cerez // ""' v.json)" != "" ]; then jq -r .cerez v.json > cerez.txt; CZ=(--cookies cerez.txt); fi
           mapfile -t ARGS < args.txt
@@ -38,7 +48,7 @@ jobs:
           KUCUK=$(jq -r '.kucuk // 0' v.json); OLCEK=0
           indir() {
             SON=-1
-            python3 -m yt_dlp --newline --no-playlist --no-warnings --retries 10 --extractor-retries 5 --concurrent-fragments 8 --js-runtimes node \
+            yt-dlp --newline --no-playlist --no-warnings --retries 10 --extractor-retries 5 --concurrent-fragments 8 --js-runtimes node \
               --merge-output-format mp4 --remux-video mp4 --write-info-json -o "out/video.%(ext)s" "${CZ[@]}" "$@" "$URL" 2> hata.txt | while IFS= read -r s; do
                 P=$(echo "$s" | sed -nE 's/^\[download\] +([0-9]+)\.[0-9]+% of ~? *([0-9.]+[KMG]iB).*/\1 \2/p')
                 if [ -n "$P" ]; then Y=${P%% *}; Y10=$((Y / 10 * 10)); if [ "$Y10" != "$SON" ]; then SON=$Y10; bildir "I yuzde $P"; fi; fi
