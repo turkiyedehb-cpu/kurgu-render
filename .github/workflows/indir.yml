@@ -15,7 +15,7 @@ env:
   SIFRE: -aes-256-cbc -pbkdf2 -iter 100000 -md sha256
 jobs:
   indir:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # ubuntu-latest artik 26.04: jq/ffmpeg eksik olabiliyor, isler sessizce dusuyordu (16 Ara)
     timeout-minutes: 120
     steps:
       - name: Indir
@@ -24,6 +24,8 @@ jobs:
           set -uo pipefail
           bildir() { if [ -n "$KANAL" ]; then curl -s -m 10 -d "$1" "https://ntfy.sh/$KANAL" >/dev/null || true; fi; }
           dur() { echo "HATA: $1"; bildir "I hata $1"; exit 1; }
+          # gerekli araclar (yeni runner imajlarinda eksik olabiliyor: is mesajsiz dusuyordu)
+          for a in jq ffmpeg; do command -v $a >/dev/null || { echo "$a eksik, kuruluyor"; sudo apt-get update -qq >/dev/null 2>&1; sudo apt-get install -y -qq $a >/dev/null 2>&1 || dur "$a kurulamadi"; }; done
           echo "$VERI" | base64 -d | openssl enc -d $SIFRE -pass env:ANAHTAR > v.json || dur "veri cozulemedi (anahtar?)"
           URL=$(jq -r .url v.json); echo "::add-mask::$URL"
           bildir "I kurulum"
@@ -42,20 +44,20 @@ jobs:
                 if [ -n "$P" ]; then Y=${P%% *}; Y10=$((Y / 10 * 10)); if [ "$Y10" != "$SON" ]; then SON=$Y10; bildir "I yuzde $P"; fi; fi
               done
           }
-          bul() { ls out/video.* 2>/dev/null | grep -v '\.info\.json$' | grep -vE '\.f[0-9]+\.|\.part$|\.ytdl$' | head -1; }
+          bul() { ls out/video.* 2>/dev/null | grep -v '\.info\.json$' | grep -vE '\.f[0-9]+\.|\.part$|\.ytdl$' | head -1 || true; } # bash -e + pipefail: dosya yoksa sessizce cikmasin, hata mesaji dur ile gelsin
           bildir "I indiriliyor"
-          indir "${ARGS[@]}"
+          indir "${ARGS[@]}" || true # basarisizsa asagida dur hata.txt ile bildirir (bash -e sessiz cikmasin)
           V=$(bul)
           if [ -z "$V" ] && [ "$KUCUK" -gt 0 ] && grep -qi 'requested format is not available' hata.txt; then
             echo "istenen kucuk surum yok: en kucuk surum indirilip kisa kenar ${KUCUK} px yapilacak"
             rm -rf out; mkdir -p out; bildir "I indiriliyor"
-            indir -f 'bv*+ba/b' -S '+res,vcodec:h264,acodec:aac'
+            indir -f 'bv*+ba/b' -S '+res,vcodec:h264,acodec:aac' || true
             V=$(bul); OLCEK=1
           fi
           rm -f cerez.txt
           [ -n "$V" ] || dur "indirilemedi: $(tail -c 400 hata.txt | URL="$URL" python3 -c 'import os,sys; print(sys.stdin.read().replace(os.environ["URL"], "<adres>").replace("\n", " "))')"
           if [ $OLCEK = 1 ]; then
-            WH=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$V" 2>/dev/null | head -1); W=${WH%x*}; H=${WH#*x}
+            WH=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$V" 2>/dev/null | head -1 || true); W=${WH%x*}; H=${WH#*x}
             if [ -n "$W" ] && [ -n "$H" ]; then
               K=$(( W < H ? W : H ))
               if [ "$K" -gt $((KUCUK + 8)) ]; then
@@ -67,8 +69,8 @@ jobs:
             fi
           fi
           # Premiere uyumu (kullanici 15 Ara): H.264 + AAC yoksa burada donusturulur (ses AAC; VP8/VP9/AV1 goruntu H.264; mp4 disi -> mp4)
-          VC=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$V" 2>/dev/null | head -1)
-          AC=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$V" 2>/dev/null | head -1)
+          VC=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$V" 2>/dev/null | head -1 || true)
+          AC=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$V" 2>/dev/null | head -1 || true)
           VA=(-c:v copy); AA=(-c:a copy); D=0
           case "$VC" in vp8|vp9|av1) VA=(-c:v libx264 -preset veryfast -crf 18 -pix_fmt yuv420p); D=1;; esac
           case "$AC" in opus|vorbis) AA=(-c:a aac -b:a 192k); D=1;; esac
