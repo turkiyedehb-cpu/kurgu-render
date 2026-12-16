@@ -39,42 +39,157 @@ jobs:
           echo "$VERI" | base64 -d | openssl enc -d $SIFRE -pass env:ANAHTAR > v.json || dur "veri cozulemedi (anahtar?)"
           # yalnizca araclari hazirla (panel "Araclari kur"): is basarili biter, onbellek kaydedilir
           if [ "$(jq -r '.hazirla // false' v.json)" = true ]; then echo "araclar hazir: yt-dlp $(yt-dlp --version) · $(ffmpeg -version | head -1)"; bildir "I hazir"; exit 0; fi
-          URL=$(jq -r .url v.json); echo "::add-mask::$URL"
-          jq -r '.args[]' v.json > args.txt
-          CZ=(); if [ "$(jq -r '.cerez // ""' v.json)" != "" ]; then jq -r .cerez v.json > cerez.txt; CZ=(--cookies cerez.txt); fi
-          mapfile -t ARGS < args.txt
-          mkdir -p out
-          # kucuk: kucuk kopya isteniyorsa kisa kenar (px). O surum yoksa en kucuk surum iner ve burada kisa kenar bu olacak sekilde kucultulur (kullanici 15 Ara)
-          KUCUK=$(jq -r '.kucuk // 0' v.json); OLCEK=0
-          indir() {
-            SON=-1
-            yt-dlp --newline --no-playlist --no-warnings --retries 10 --extractor-retries 5 --concurrent-fragments 8 --js-runtimes node \
-              --merge-output-format mp4 --remux-video mp4 --write-info-json -o "out/video.%(ext)s" "${CZ[@]}" "$@" "$URL" 2> hata.txt | while IFS= read -r s; do
-                P=$(echo "$s" | sed -nE 's/^\[download\] +([0-9]+)\.[0-9]+% of ~? *([0-9.]+[KMG]iB).*/\1 \2/p')
-                if [ -n "$P" ]; then Y=${P%% *}; Y10=$((Y / 10 * 10)); if [ "$Y10" != "$SON" ]; then SON=$Y10; bildir "I yuzde $P"; fi; fi
-              done
-          }
-          bul() { ls out/video.* 2>/dev/null | grep -v '\.info\.json$' | grep -vE '\.f[0-9]+\.|\.part$|\.ytdl$' | head -1 || true; } # bash -e + pipefail: dosya yoksa sessizce cikmasin, hata mesaji dur ile gelsin
-          bildir "I indiriliyor"
-          indir "${ARGS[@]}" || true # basarisizsa asagida dur hata.txt ile bildirir (bash -e sessiz cikmasin)
-          V=$(bul)
-          if [ -z "$V" ] && [ "$KUCUK" -gt 0 ] && grep -qi 'requested format is not available' hata.txt; then
-            echo "istenen kucuk surum yok: en kucuk surum indirilip kisa kenar ${KUCUK} px yapilacak"
-            rm -rf out; mkdir -p out; bildir "I indiriliyor"
-            indir -f 'bv*+ba/b' -S '+res,vcodec:h264,acodec:aac' || true
-            V=$(bul); OLCEK=1
+          # kaynak (kullanici 16 Ara: "dosyasi olan ama GitHub'da inemeyenleri yukleyip donustur"): panel dosyayi sifreleyip
+          # release <kaynak> icine kaynak.enc.NNN parcalari olarak koyar; burada alinip cozulur, YouTube'a hic gidilmez
+          # Cloudflare yolu (kullanici 16 Ara, Premiere'e uygun indir): kaynak adresi burada yt-dlp ile CEREZSIZ bulunur,
+          # dosya profilin Cloudflare aktaricisi uzerinden cekilir (asagidaki dogrudan indirme). Her asama loga yazilir.
+          if [ "$(jq -r '.cf.adres // ""' v.json)" != "" ]; then
+            CFA=$(jq -r .cf.adres v.json); CFG=$(jq -r .cf.gizli v.json); echo "::add-mask::$CFG"
+            URL=$(jq -r .url v.json); echo "::add-mask::$URL"
+            echo "== 1/4 Kaynak adresi araniyor (yt-dlp -g, cerezsiz) =="; bildir "I araniyor"
+            jq -r '.args[]' v.json > args.txt; mapfile -t ARGS < args.txt; SEC=()
+            for ((i = 0; i < ${#ARGS[@]}; i++)); do case "${ARGS[$i]}" in -f|-S) SEC+=("${ARGS[$i]}" "${ARGS[$((i + 1))]}"); i=$((i + 1));; esac; done
+            [ ${#SEC[@]} -gt 0 ] || SEC=(-f 'bv*+ba/b')
+            echo "   secim: ${SEC[*]}"
+            yt-dlp -g --no-playlist --no-warnings --retries 5 --extractor-retries 5 --js-runtimes node "${SEC[@]}" "$URL" > adresler.txt 2> hata.txt || true
+            mapfile -t ADR < <(grep -E '^https?://' adresler.txt || true)
+            [ ${#ADR[@]} -gt 0 ] || dur "kaynak adresi bulunamadi: $(tail -c 400 hata.txt | URL="$URL" python3 -c 'import os,sys; print(sys.stdin.read().replace(os.environ["URL"], "<adres>").replace("\n", " "))')"
+            for a in "${ADR[@]}"; do echo "::add-mask::$a"
+              H=$(echo "$a" | sed -E 's#^https?://([^/?]+).*#\1#'); IT=$(grep -oE '[?&]itag=[0-9]+' <<< "$a" | head -1 | cut -d= -f2); CL=$(grep -oE '[?&]clen=[0-9]+' <<< "$a" | head -1 | cut -d= -f2); MI=$(grep -oE '[?&]mime=[^&]+' <<< "$a" | head -1 | cut -d= -f2 | sed 's/%2F/\//')
+              echo "   bulundu: ${H} · itag ${IT:--} · ${MI:--} · $(( ${CL:-0} / 1048576 )) MB"
+              case "$H" in *.googlevideo.com) ;; *) dur "kaynak adresi googlevideo degil ($H): aktarici yalniz onu kabul eder";; esac
+            done
+            echo "== 2/4 Adresler Cloudflare aktaricisina yonlendiriliyor: ${CFA} (${#ADR[@]} adres: $([ ${#ADR[@]} -gt 1 ] && echo 'goruntu ve ses ayri, sonra birlestirilecek' || echo 'goruntu + ses tek dosya')) =="
+            DJ=$(for a in "${ADR[@]}"; do printf '%s/%s?u=%s\n' "$CFA" "$CFG" "$(jq -rn --arg u "$a" '$u|@uri')"; done | jq -R . | jq -s .)
+            jq --argjson d "$DJ" '.dogrudan = $d' v.json > v2.json && mv v2.json v.json
+            bildir "I aktarici ${#ADR[@]} adres"
+            echo "== 3/4 Aktaricidan indiriliyor =="
           fi
-          rm -f cerez.txt
-          [ -n "$V" ] || dur "indirilemedi: $(tail -c 400 hata.txt | URL="$URL" python3 -c 'import os,sys; print(sys.stdin.read().replace(os.environ["URL"], "<adres>").replace("\n", " "))')"
-          if [ $OLCEK = 1 ]; then
-            WH=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$V" 2>/dev/null | head -1 || true); W=${WH%x*}; H=${WH#*x}
-            if [ -n "$W" ] && [ -n "$H" ]; then
-              K=$(( W < H ? W : H ))
-              if [ "$K" -gt $((KUCUK + 8)) ]; then
-                if [ "$W" -lt "$H" ]; then SC="scale=${KUCUK}:-2"; else SC="scale=-2:${KUCUK}"; fi
-                echo "kucuk kopya: ${W}x${H} -> kisa kenar ${KUCUK}"; bildir "I kucultuluyor ${KUCUK}"
-                if ffmpeg -y -hide_banner -v error -i "$V" -map '0:v:0?' -map '0:a?' -vf "$SC" -c:v libx264 -preset veryfast -crf 26 -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart out/kucuk.mp4; then rm -f "$V"; mv out/kucuk.mp4 out/video.mp4; V=out/video.mp4
-                else rm -f out/kucuk.mp4; echo "kucultulemedi, indirilen gonderiliyor"; fi
+          # yerel cf yolu (kullanici 16 Ara): kaynak adresi panelde (bilgisayarda) cerezsiz bulundu, aktarici linkiyle geldi
+          if [ "$(jq -r '.cfBilgi.host // ""' v.json)" != "" ]; then
+            echo "== 1/4 Kaynak adresi bilgisayarda bulundu (yt-dlp -g): $(jq -r .cfBilgi.n v.json) adres =="
+            echo "== 2/4 Cloudflare aktaricisi: $(jq -r .cfBilgi.host v.json) ($(jq -r '.cfBilgi.profil // "-"' v.json)) =="
+            echo "== 3/4 Aktaricidan indiriliyor =="; bildir "I aktarici $(jq -r .cfBilgi.n v.json) adres"
+          fi
+          # parcali donusturme (kullanici 16 Ara: "donusturmeyi makinelere bolup en son birlestirelim"): panel uzun videoyu
+          # ~5 dk'lik parcalara boler; bu is aktaricidan YALNIZ kendi araligini (Range) okuyup H.264'e cevirir ya da sesin tamamini AAC yapar
+          PARCA=0
+          if [ "$(jq -r '.parca.u // ""' v.json)" != "" ]; then
+            PARCA=1; PU=$(jq -r .parca.u v.json); echo "::add-mask::$PU"
+            PT=$(jq -r .parca.tur v.json); PB=$(jq -r .parca.bas v.json); PS=$(jq -r .parca.sure v.json); PN=$(jq -r .parca.no v.json); PK=$(jq -r .parca.toplam v.json)
+            mkdir -p out; echo '{}' > out/video.info.json
+            if [ "$PT" = ses ]; then
+              echo "== Ses parcasi: tum ses AAC 192k (${PS} sn) =="; bildir "I parca ses"
+              ARGS=(-i "$PU" -map 0:a:0 -vn -c:a aac -b:a 192k); CIK=out/video.m4a
+            else
+              echo "== Goruntu parcasi ${PN}/${PK}: ${PB}. sn'den ${PS} sn, H.264 ultrafast crf 18 =="; bildir "I parca $PN"
+              ARGS=(-ss "$PB" -t "$PS" -i "$PU" -map 0:v:0 -an -c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p); CIK=out/video.mp4
+            fi
+            T0=$(date +%s); rm -f ilerleme.txt
+            ffmpeg -y -hide_banner -v error -nostats -progress ilerleme.txt -user_agent 'Mozilla/5.0' -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "${ARGS[@]}" -movflags +faststart "$CIK" & FP=$!
+            while kill -0 $FP 2>/dev/null; do
+              sleep 5; [ -f ilerleme.txt ] || continue
+              OT=$(grep -oE '^out_time_us=[0-9]+' ilerleme.txt | tail -1 | cut -d= -f2); OT=$(( ${OT:-0} / 1000000 ))
+              HZ=$(grep -oE '^speed=.*' ilerleme.txt | tail -1 | cut -d= -f2 | tr -d ' '); FPS=$(grep -oE '^fps=.*' ilerleme.txt | tail -1 | cut -d= -f2)
+              BY=$(stat -c %s "$CIK" 2>/dev/null || echo 0); DT=$(( $(date +%s) - T0 )); Y=$(( OT * 100 / (PS > 0 ? PS : 1) ))
+              echo "parca: %$Y · ${OT}/${PS} sn · ${FPS:-?} fps · hiz ${HZ:-?} · $((BY / 1048576)) MB · ${DT} sn"; bildir "I yuzde $Y $((BY / 1048576))MiB"
+            done
+            wait $FP || dur "parca donusturulemedi"
+            V=$CIK; echo "parca bitti: $(( $(stat -c %s "$V") / 1048576 )) MB ($(( $(date +%s) - T0 )) sn)"
+          fi
+          KAYNAK=$(jq -r '.kaynak // ""' v.json)
+          DOGRUDAN=$(jq -r '(.dogrudan // []) | length' v.json)
+          if [ "$PARCA" = 1 ]; then :
+          elif [ "$DOGRUDAN" -gt 0 ]; then
+            # deneme (kullanici 16 Ara): panelin bulup gonderdigi dogrudan dosya adresleri (goruntu, ses) indirilip birlestirilir
+            mkdir -p out; bildir "I indiriliyor"; I=0
+            for u in $(jq -r '.dogrudan[]' v.json); do
+              echo "::add-mask::$u"
+              # ilerleme her 5 sn loga ve panele (kullanici 16 Ara: "ilerlemenin tum logunu basalim")
+              TOP=$(echo "$u" | grep -oE 'clen(%3D|=)[0-9]+' | grep -oE '[0-9]+$' | head -1 || true); TOP=${TOP:-0}
+              # hiz (kullanici 16 Ara: "yavas ilerliyor"): boyut biliniyorsa dosya 8 araliga bolunup ayni anda cekilir
+              # (Worker her araligi ayri calistirir, YouTube'un tek baglanti yavaslatmasi asilir), sonra birlestirilir
+              rm -f out/p$I.* kod.*.txt curl_hata.txt; T0=$(date +%s); ONC=0
+              if [ "$TOP" -gt 0 ]; then N=8; PB=$(( (TOP + N - 1) / N ))
+                for j in $(seq 0 $((N - 1))); do A=$(( j * PB )); B=$(( A + PB - 1 )); [ $B -lt $TOP ] || B=$((TOP - 1)); [ $A -lt $TOP ] || continue
+                  # yarim kalan aralik bastan degil kaldigi yerden devam eder (eskiden bastan iniyordu: ilerleme geri gidiyordu)
+                  # (16 Ara) yalniz 200/206 yanitlar eklenir (hata metni dosyaya karismaz); yarim kalan aralik 12 kez, artan beklemeyle denenir
+                  ( : > "out/p$I.$j"; for d in $(seq 1 12); do V0=$(stat -c %s "out/p$I.$j"); [ $V0 -ge $((B - A + 1)) ] && break
+                      KD=$(curl -sS -L -r "$((A + V0))-$B" -o "out/q$I.$j" -w '%{http_code}' -A 'Mozilla/5.0' "$u" 2>> curl_hata.txt || true)
+                      if [ "$KD" = 200 ] || [ "$KD" = 206 ]; then cat "out/q$I.$j" >> "out/p$I.$j" 2>/dev/null
+                      else echo "aralik $j deneme $d: HTTP $KD $(head -c 160 "out/q$I.$j" 2>/dev/null | tr -c '[:print:]' ' ')"; fi
+                      echo "$KD" > kod.$j.txt; rm -f "out/q$I.$j"
+                      [ "$(stat -c %s "out/p$I.$j")" -ge $((B - A + 1)) ] && { echo 206 > kod.$j.txt; break; }; sleep $((d * 2)); done ) &
+                done
+              else ( curl -sS -L -o "out/p$I.0" -w '%{http_code}\n' -A 'Mozilla/5.0' "$u" > kod.0.txt 2> curl_hata.txt || echo 000 > kod.0.txt ) & fi
+              while [ -n "$(jobs -r)" ]; do
+                sleep 5; S=$( (cat out/p$I.* out/q$I.* 2>/dev/null || true) | wc -c); DT=$(( $(date +%s) - T0 )); HIZ=$(( (S - ONC) / 5 / 1024 )); ONC=$S
+                if [ "$TOP" -gt 0 ]; then Y=$(( S * 100 / TOP )); echo "adres $I: %$Y · $((S / 1048576)) / $((TOP / 1048576)) MB · ${HIZ} KB/sn · ${DT} sn"; bildir "I yuzde $Y $((S / 1048576))MiB"
+                else echo "adres $I: $((S / 1048576)) MB · ${HIZ} KB/sn · ${DT} sn"; fi
+              done
+              wait || true
+              cat $(ls out/p$I.* | sort -t. -k2 -n) > "out/p$I"; rm -f out/p$I.*
+              K=$( (cat kod.*.txt 2>/dev/null || true) | sort -u | tr '\n' ' '); K=${K% }; rm -f kod.*.txt
+              [ -s curl_hata.txt ] && echo "curl: $(head -c 300 curl_hata.txt)"
+              if [ "$TOP" -gt 0 ]; then if [ "$(stat -c %s "out/p$I")" = "$TOP" ]; then K=200; else K="eksik ($(stat -c %s "out/p$I") / $TOP bayt; kodlar $K)"; fi
+              elif [ "$K" = 206 ]; then K=200; fi
+              echo "adres $I: HTTP $K, $(( $(stat -c %s "out/p$I" 2>/dev/null || echo 0) / 1048576 )) MB ($(( $(date +%s) - T0 )) sn)"
+              [ "$K" = 200 ] || [ "$K" = 206 ] || echo "sunucu yaniti: $(head -c 300 "out/p$I" | tr -c '[:print:]' ' ')"
+              [ "$K" = 200 ] || [ "$K" = 206 ] || dur "dogrudan adres indirilemedi: HTTP $K (adres $I)"
+              I=$((I + 1))
+            done
+            if [ $I -gt 1 ]; then ffmpeg -y -hide_banner -v error -i out/p0 -i out/p1 -map 0:v:0 -map 1:a:0 -c copy out/video.mkv || dur "birlestirilemedi"; rm -f out/p0 out/p1
+            else mv out/p0 out/video.mp4; fi
+            echo '{}' > out/video.info.json
+            V=$(ls out/video.* | grep -v '\.info\.json$' | head -1 || true)
+            [ -n "$(jq -r '(.cf.adres // .cfBilgi.host) // ""' v.json)" ] && echo "== 4/4 Indi: $(( $(stat -c %s "$V") / 1048576 )) MB; Premiere uyumu kontrolu, sifreleme ve yukleme =="
+          elif [ -n "$KAYNAK" ]; then
+            mkdir -p out yk; bildir "I aliniyor"
+            for t in 1 2 3; do gh release download "$KAYNAK" -R "${{ github.repository }}" -p 'kaynak.enc.*' -D yk --clobber && break; [ $t = 3 ] && dur "yuklenen dosya alinamadi"; sleep 5; done
+            cat $(ls yk/kaynak.enc.* | sort) | openssl enc -d $SIFRE -pass env:ANAHTAR > "out/video.$(jq -r '.ext // "mp4"' v.json)" || dur "yuklenen dosya cozulemedi"
+            rm -rf yk; gh release delete "$KAYNAK" -R "${{ github.repository }}" -y --cleanup-tag >/dev/null 2>&1 || true
+            echo '{}' > out/video.info.json
+            V=$(ls out/video.* | grep -v '\.info\.json$' | head -1 || true)
+            [ -n "$V" ] || dur "yuklenen dosya bos"
+            echo "yuklenen dosya alindi: $(( $(stat -c %s "$V") / 1048576 )) MB"
+          else
+            URL=$(jq -r .url v.json); echo "::add-mask::$URL"
+            jq -r '.args[]' v.json > args.txt
+            CZ=(); if [ "$(jq -r '.cerez // ""' v.json)" != "" ]; then jq -r .cerez v.json > cerez.txt; CZ=(--cookies cerez.txt); fi
+            mapfile -t ARGS < args.txt
+            mkdir -p out
+            # kucuk: kucuk kopya isteniyorsa kisa kenar (px). O surum yoksa en kucuk surum iner ve burada kisa kenar bu olacak sekilde kucultulur (kullanici 15 Ara)
+            KUCUK=$(jq -r '.kucuk // 0' v.json); OLCEK=0
+            indir() {
+              SON=-1
+              yt-dlp --newline --no-playlist --no-warnings --retries 10 --extractor-retries 5 --concurrent-fragments 8 --js-runtimes node \
+                --merge-output-format mp4 --remux-video mp4 --write-info-json -o "out/video.%(ext)s" "${CZ[@]}" "$@" "$URL" 2> hata.txt | while IFS= read -r s; do
+                  P=$(echo "$s" | sed -nE 's/^\[download\] +([0-9]+)\.[0-9]+% of ~? *([0-9.]+[KMG]iB).*/\1 \2/p')
+                  if [ -n "$P" ]; then Y=${P%% *}; Y10=$((Y / 10 * 10)); if [ "$Y10" != "$SON" ]; then SON=$Y10; bildir "I yuzde $P"; fi; fi
+                done
+            }
+            bul() { ls out/video.* 2>/dev/null | grep -v '\.info\.json$' | grep -vE '\.f[0-9]+\.|\.part$|\.ytdl$' | head -1 || true; } # bash -e + pipefail: dosya yoksa sessizce cikmasin, hata mesaji dur ile gelsin
+            bildir "I indiriliyor"
+            indir "${ARGS[@]}" || true # basarisizsa asagida dur hata.txt ile bildirir (bash -e sessiz cikmasin)
+            V=$(bul)
+            if [ -z "$V" ] && [ "$KUCUK" -gt 0 ] && grep -qi 'requested format is not available' hata.txt; then
+              echo "istenen kucuk surum yok: en kucuk surum indirilip kisa kenar ${KUCUK} px yapilacak"
+              rm -rf out; mkdir -p out; bildir "I indiriliyor"
+              indir -f 'bv*+ba/b' -S '+res,vcodec:h264,acodec:aac' || true
+              V=$(bul); OLCEK=1
+            fi
+            rm -f cerez.txt
+            [ -n "$V" ] || dur "indirilemedi: $(tail -c 400 hata.txt | URL="$URL" python3 -c 'import os,sys; print(sys.stdin.read().replace(os.environ["URL"], "<adres>").replace("\n", " "))')"
+            if [ $OLCEK = 1 ]; then
+              WH=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$V" 2>/dev/null | head -1 || true); W=${WH%x*}; H=${WH#*x}
+              if [ -n "$W" ] && [ -n "$H" ]; then
+                K=$(( W < H ? W : H ))
+                if [ "$K" -gt $((KUCUK + 8)) ]; then
+                  if [ "$W" -lt "$H" ]; then SC="scale=${KUCUK}:-2"; else SC="scale=-2:${KUCUK}"; fi
+                  echo "kucuk kopya: ${W}x${H} -> kisa kenar ${KUCUK}"; bildir "I kucultuluyor ${KUCUK}"
+                  if ffmpeg -y -hide_banner -v error -i "$V" -map '0:v:0?' -map '0:a?' -vf "$SC" -c:v libx264 -preset veryfast -crf 26 -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart out/kucuk.mp4; then rm -f "$V"; mv out/kucuk.mp4 out/video.mp4; V=out/video.mp4
+                  else rm -f out/kucuk.mp4; echo "kucultulemedi, indirilen gonderiliyor"; fi
+                fi
               fi
             fi
           fi
@@ -82,24 +197,38 @@ jobs:
           VC=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$V" 2>/dev/null | head -1 || true)
           AC=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$V" 2>/dev/null | head -1 || true)
           VA=(-c:v copy); AA=(-c:a copy); D=0
-          case "$VC" in vp8|vp9|av1) VA=(-c:v libx264 -preset veryfast -crf 18 -pix_fmt yuv420p); D=1;; esac
+          # (kullanici 16 Ara: "cok yavas", 63 dk video veryfast ile ~3x hizda ~21 dk) ultrafast ~3 kat hizli; dosya buyur, kalite ayni duzeyde (crf 18)
+          case "$VC" in vp8|vp9|av1) VA=(-c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p); D=1;; esac
           case "$AC" in opus|vorbis) AA=(-c:a aac -b:a 192k); D=1;; esac
           [ "${V##*.}" != mp4 ] && D=1
-          if [ $D = 1 ]; then
+          if [ $D = 1 ] && [ "$PARCA" != 1 ]; then
             echo "Premiere uyumu: goruntu ${VC:--} ses ${AC:--} donusturuluyor"; bildir "I donusturuluyor ${VC:--} ${AC:--}"
-            if ffmpeg -y -hide_banner -v error -i "$V" -map '0:v:0?' -map '0:a?' "${VA[@]}" "${AA[@]}" -movflags +faststart out/uyum.mp4; then rm -f "$V"; mv out/uyum.mp4 out/video.mp4; V=out/video.mp4
+            # ilerleme (kullanici 16 Ara: "bu asamada da tum ilerleme loglarini gorelim"): ffmpeg -progress her 5 sn loga ve panele
+            SURE=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$V" 2>/dev/null | cut -d. -f1 || true); SURE=${SURE:-0}; T0=$(date +%s)
+            echo "   sure: $((SURE / 60)) dk $((SURE % 60)) sn · goruntu: ${VA[*]} · ses: ${AA[*]}"
+            rm -f ilerleme.txt; ffmpeg -y -hide_banner -v error -nostats -progress ilerleme.txt -i "$V" -map '0:v:0?' -map '0:a?' "${VA[@]}" "${AA[@]}" -movflags +faststart out/uyum.mp4 & FP=$!
+            while kill -0 $FP 2>/dev/null; do
+              sleep 5; [ -f ilerleme.txt ] || continue
+              OT=$(grep -oE '^out_time_us=[0-9]+' ilerleme.txt | tail -1 | cut -d= -f2); OT=$(( ${OT:-0} / 1000000 ))
+              HZ=$(grep -oE '^speed=.*' ilerleme.txt | tail -1 | cut -d= -f2 | tr -d ' '); FPS=$(grep -oE '^fps=.*' ilerleme.txt | tail -1 | cut -d= -f2)
+              BY=$(stat -c %s out/uyum.mp4 2>/dev/null || echo 0); DT=$(( $(date +%s) - T0 ))
+              if [ "$SURE" -gt 0 ]; then Y=$(( OT * 100 / SURE )); KL=$( [ "$OT" -gt 0 ] && echo $(( DT * (SURE - OT) / OT )) || echo '?')
+                echo "donusturme: %$Y · ${OT}/${SURE} sn · ${FPS:-?} fps · hiz ${HZ:-?} · $((BY / 1048576)) MB · ${DT} sn gecti, ~${KL} sn kaldi"; bildir "I yuzde $Y $((BY / 1048576))MiB"
+              else echo "donusturme: ${OT} sn · ${FPS:-?} fps · hiz ${HZ:-?} · $((BY / 1048576)) MB · ${DT} sn"; fi
+            done
+            if wait $FP; then echo "donusturme bitti: $(( $(stat -c %s out/uyum.mp4) / 1048576 )) MB ($(( $(date +%s) - T0 )) sn)"; rm -f "$V"; mv out/uyum.mp4 out/video.mp4; V=out/video.mp4
             else rm -f out/uyum.mp4; echo "donusturulemedi, orijinal gonderiliyor"; fi
           fi
           EXT=${V##*.}; BOYUT=$(stat -c %s "$V")
           jq -c --arg ext "$EXT" --argjson boyut "$BOYUT" '{baslik: .title, id: .id, sure: .duration, yukseklik: .height, genislik: .width, ext: $ext, boyut: $boyut}' out/video.info.json > bilgi.json 2>/dev/null || echo "{\"ext\":\"$EXT\",\"boyut\":$BOYUT}" > bilgi.json
           echo "indi: $((BOYUT / 1048576)) MB ($EXT)"
-          bildir "I sifreleniyor $BOYUT"
+          echo "sifreleniyor ($((BOYUT / 1048576)) MB)"; bildir "I sifreleniyor $BOYUT"
           mkdir -p enc
           openssl enc -e $SIFRE -pass env:ANAHTAR -in "$V" | split -b 1900m -d -a 3 - enc/video.enc. || dur "sifrelenemedi"
           openssl enc -e $SIFRE -pass env:ANAHTAR -in bilgi.json -out enc/bilgi.enc || dur "sifrelenemedi"
           rm -rf out
           for t in 1 2 3; do gh release create "i-$ETIKET" -R "${{ github.repository }}" --prerelease --title "i-$ETIKET" --notes "gecici indirme (sifreli)" && break; [ $t = 3 ] && dur "release acilamadi"; sleep 5; done
-          bildir "I yukleniyor $BOYUT"
+          echo "sifrelendi, GitHub'a yukleniyor: $(ls enc | wc -l) parca"; bildir "I yukleniyor $BOYUT"
           for f in enc/*; do
             for t in 1 2 3 4 5; do gh release upload "i-$ETIKET" "$f" -R "${{ github.repository }}" --clobber && break; [ $t = 5 ] && dur "yuklenemedi: $(basename $f)"; sleep $((t * 5)); done
           done
